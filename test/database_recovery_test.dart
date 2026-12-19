@@ -156,10 +156,19 @@ Future<void> main() async {
     DatabaseService.databasePathOverride = dbPath;
   });
 
-  tearDown(() {
+  tearDown(() async {
+    // Windows will not delete a file that is still open, so close first.
+    await DatabaseService.instance.close();
     DatabaseService.resetForTesting();
-    if (tempRoot.existsSync()) {
-      tempRoot.deleteSync(recursive: true);
+    for (var attempt = 0; attempt < 5; attempt++) {
+      if (!tempRoot.existsSync()) {
+        break;
+      }
+      try {
+        tempRoot.deleteSync(recursive: true);
+      } on FileSystemException {
+        await Future.delayed(const Duration(milliseconds: 50));
+      }
     }
   });
 
