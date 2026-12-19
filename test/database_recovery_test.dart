@@ -1,5 +1,5 @@
+import 'dart:convert';
 import 'dart:io';
-import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:screen_time_tracker/models/app_usage.dart';
@@ -82,27 +82,23 @@ AppUsage usage(String process, int seconds) => AppUsage(
     );
 
 /// `flutter test` on Windows does not put sqlite3.dll where the sqlite3
-/// package looks for it, so copy the copy bundled with sqflite_common_ffi next
+/// package looks for it, so copy the one bundled with sqflite_common_ffi next
 /// to the test runner. Returns why the database tests cannot run, or null.
 Future<String?> _prepareSqlite() async {
   try {
     if (Platform.isWindows) {
-      final libUri = await Isolate.resolvePackageUri(
-        Uri.parse('package:sqflite_common_ffi/sqflite_ffi.dart'),
-      );
-      if (libUri != null) {
-        final source = File('${File.fromUri(libUri).parent.path}'
-            '${Platform.pathSeparator}src${Platform.pathSeparator}windows'
-            '${Platform.pathSeparator}sqlite3.dll');
-        if (source.existsSync()) {
-          for (final target in [
-            File(Platform.resolvedExecutable).parent.path,
-            Directory.current.path,
-          ]) {
+      final bundled = _bundledSqliteDll();
+      if (bundled != null) {
+        for (final dir in [
+          File(Platform.resolvedExecutable).parent.path,
+          Directory.current.path,
+        ]) {
+          final target = File('$dir${Platform.pathSeparator}sqlite3.dll');
+          if (!target.existsSync()) {
             try {
-              source.copySync('$target${Platform.pathSeparator}sqlite3.dll');
+              bundled.copySync(target.path);
             } catch (_) {
-              // Not writable; the next location or the probe below will say.
+              // Not writable; the probe below says whether it worked anyway.
             }
           }
         }
@@ -117,11 +113,40 @@ Future<String?> _prepareSqlite() async {
   }
 }
 
+/// Finds the sqlite3.dll shipped inside the sqflite_common_ffi package by
+/// reading the package config the test run was started with.
+File? _bundledSqliteDll() {
+  final config = File('${Directory.current.path}'
+      '${Platform.pathSeparator}.dart_tool'
+      '${Platform.pathSeparator}package_config.json');
+  if (!config.existsSync()) {
+    return null;
+  }
+  try {
+    final json = jsonDecode(config.readAsStringSync()) as Map<String, dynamic>;
+    for (final package in (json['packages'] as List)) {
+      if (package is! Map || package['name'] != 'sqflite_common_ffi') {
+        continue;
+      }
+      final rootUri = Uri.parse(package['rootUri'] as String);
+      final resolved =
+          rootUri.hasScheme ? rootUri : config.parent.uri.resolveUri(rootUri);
+      final dll = File('${resolved.toFilePath()}'
+          '${Platform.pathSeparator}lib${Platform.pathSeparator}src'
+          '${Platform.pathSeparator}windows${Platform.pathSeparator}sqlite3.dll');
+      return dll.existsSync() ? dll : null;
+    }
+  } catch (_) {
+    // Fall through: the probe reports that sqlite is unavailable.
+  }
+  return null;
+}
+
 Future<void> main() async {
   TestWidgetsFlutterBinding.ensureInitialized();
   final sqliteUnavailable = await _prepareSqlite();
   if (sqliteUnavailable != null) {
-    print('Database recovery tests skipped: $sqliteUnavailable');
+    print('Database recovery tests cannot run here: $sqliteUnavailable');
   }
 
   setUp(() {
@@ -141,8 +166,8 @@ Future<void> main() async {
   void dbTest(String description, Future<void> Function() body) {
     test(description, () async {
       if (sqliteUnavailable != null) {
-        // Reported once above; nothing to check without a working sqlite.
-        return;
+        // A green run that skipped these would prove nothing about Windows.
+        fail('database tests must run here: $sqliteUnavailable');
       }
       await body();
     });
