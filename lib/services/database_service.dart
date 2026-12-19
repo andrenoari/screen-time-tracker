@@ -527,9 +527,13 @@ class DatabaseService {
 
   /// Close the database
   Future<void> close() async {
-    final db = await database;
-    await db.close();
+    final future = _dbFuture;
     _dbFuture = null;
+    if (future == null) {
+      return;
+    }
+    final db = await future;
+    await db.close();
   }
 
   /// Get usage for a specific process on a specific date
