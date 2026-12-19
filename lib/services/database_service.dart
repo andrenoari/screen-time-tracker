@@ -1,11 +1,12 @@
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import '../models/app_usage.dart';
 
 class DatabaseService {
-  static Database? _database;
+  static Future<Database>? _dbFuture;
   static final DatabaseService instance = DatabaseService._init();
   static const int _dbVersion = 2;
 
@@ -71,24 +72,118 @@ class DatabaseService {
     );
   }
 
-  Future<Database> get database async {
-    if (_database != null) return _database!;
-    _database = await _initDB();
-    return _database!;
-  }
+  // The future is cached so concurrent startup callers share a single open.
+  Future<Database> get database => _dbFuture ??= _initDB().catchError((Object e) {
+        _dbFuture = null;
+        throw e;
+      });
 
   Future<Database> _initDB() async {
     // Initialize FFI for Windows
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
 
-    final appDir = await getApplicationSupportDirectory();
-    final dbPath = join(appDir.path, 'screen_time.db');
+    final override = databasePathOverride;
+    final String dbPath;
+    if (override != null) {
+      dbPath = override;
+    } else {
+      final appDir = await getApplicationSupportDirectory();
+      dbPath = join(appDir.path, 'screen_time.db');
+    }
 
     // Ensure directory exists
-    await Directory(appDir.path).create(recursive: true);
+    await Directory(dirname(dbPath)).create(recursive: true);
 
-    return await databaseFactoryFfi.openDatabase(
+    Database? db;
+    try {
+      db = await _openDB(dbPath);
+      final check = await db.rawQuery('PRAGMA quick_check');
+      if (check.length == 1 && check.first.values.first == 'ok') {
+        return db;
+      }
+      debugPrint('Database integrity check failed: $check');
+    } on DatabaseException catch (e) {
+      if (!isCorruptionCode(e.getResultCode())) {
+        await db?.close();
+        rethrow;
+      }
+      debugPrint('Database is corrupted: $e');
+    }
+
+    // Windows cannot rename a file that is still open.
+    await db?.close();
+    await _quarantineCorruptDB(dbPath);
+    return _openDB(dbPath);
+  }
+
+  /// Points the service at a throwaway file so tests never touch the real one.
+  @visibleForTesting
+  static String? databasePathOverride;
+
+  @visibleForTesting
+  static void resetForTesting() {
+    _dbFuture = null;
+    databasePathOverride = null;
+  }
+
+  @visibleForTesting
+  static bool isCorruptionCode(int? code) {
+    if (code == null) return false;
+    // sqflite reports extended codes; the low byte is the primary one.
+    final primary = code & 0xFF;
+    return primary == 11 || primary == 26; // SQLITE_CORRUPT, SQLITE_NOTADB
+  }
+
+  @visibleForTesting
+  static String corruptBackupPath(String dbPath, DateTime now) {
+    final stamp = now
+        .toIso8601String()
+        .replaceAll(RegExp(r'[-:]'), '')
+        .split('.')
+        .first
+        .replaceAll('T', '-');
+    return '$dbPath.corrupt-$stamp';
+  }
+
+  /// Keeps the damaged files for manual recovery instead of deleting them.
+  Future<void> _quarantineCorruptDB(String dbPath) async {
+    final backupPath = corruptBackupPath(dbPath, DateTime.now());
+    // Sidecars go first so an old WAL or hot journal is never replayed into a
+    // fresh database.
+    for (final suffix in ['-wal', '-shm', '-journal', '']) {
+      final file = File('$dbPath$suffix');
+      if (await file.exists()) {
+        await _moveAside(file, File('$backupPath$suffix'));
+      }
+    }
+    debugPrint('Corrupted database moved to $backupPath');
+  }
+
+  /// Windows refuses to rename a file another process still holds open (a
+  /// second copy of the app, antivirus). Give it a moment, then fail with
+  /// something a user can act on instead of a bare file-system error.
+  Future<void> _moveAside(File source, File target) async {
+    for (var attempt = 0; ; attempt++) {
+      try {
+        await source.rename(target.path);
+        return;
+      } on FileSystemException catch (e) {
+        if (attempt >= 2) {
+          throw FileSystemException(
+            'The database is damaged and ${source.path} could not be moved '
+            'aside. Close any other copy of Screen Time and try again.',
+            source.path,
+            e.osError,
+          );
+        }
+        await Future.delayed(const Duration(milliseconds: 100));
+      }
+    }
+  }
+
+  Future<Database> _openDB(String dbPath) {
+    return databaseFactoryFfi.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
         version: _dbVersion,
@@ -434,7 +529,7 @@ class DatabaseService {
   Future<void> close() async {
     final db = await database;
     await db.close();
-    _database = null;
+    _dbFuture = null;
   }
 
   /// Get usage for a specific process on a specific date
